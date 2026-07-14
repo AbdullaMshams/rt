@@ -1,8 +1,11 @@
 # rt — a ray tracer
 
 A ray tracer written in Rust that renders a 3D scene of spheres, cubes,
-cylinders and planes into a `.ppm` image, with per-pixel lighting and
-shadows.
+cylinders and planes into a `.ppm` image, with per-pixel lighting,
+shadows, a gradient sky, checkerboard surfaces, anti-aliasing, and
+mirror reflections.
+
+![showcase render](images/showcase.png)
 
 ## How it works
 
@@ -16,8 +19,13 @@ For each pixel:
 1. **Cast a primary ray** from the camera through that pixel.
 2. **Find the closest object it hits** (sphere, cube, cylinder or plane) —
    every object type knows how to test whether/where a ray intersects it.
-3. **If nothing was hit**, the pixel gets the background color.
+3. **If nothing was hit**, the pixel gets the sky color — a gradient from
+   a horizon color to a zenith color, based on how much the ray points
+   upward (`Scene::sky_color` in `src/scene.rs`), instead of flat black.
 4. **If something was hit**, compute its color:
+   - Look up the surface's base color at that exact point — either a flat
+     color, or a **checkerboard pattern** evaluated from the point's
+     position (`Material::color_at` in `src/material.rs`).
    - Add a small **ambient** term so shadowed areas aren't pure black.
    - For each light in the scene, cast a **shadow ray** from the hit point
      toward the light. If another object blocks that ray, the point is in
@@ -25,7 +33,15 @@ For each pixel:
    - Otherwise, add **diffuse** light (brighter when the surface faces the
      light more directly) and a **specular** highlight (a small bright spot
      where the reflection lines up with the camera).
+   - If the material is reflective and there's bounce budget left, cast a
+     **reflection ray** and recursively repeat this whole process from the
+     hit point in the mirror direction, blending the result in
+     (`shading::trace` in `src/shading.rs`).
 5. Write the final RGB color as one line of the output `.ppm` file.
+
+To reduce jagged ("aliased") edges, each pixel can be split into an
+`aa × aa` grid of sub-samples, each cast as its own ray and averaged —
+see `--aa` below.
 
 ## Building and running
 
@@ -53,19 +69,32 @@ naturally take longer.
 
 | Flag | Meaning | Default |
 |---|---|---|
-| `--scene <name>` | Which built-in scene to render: `sphere`, `plane-cube`, `all-objects`, `all-objects-alt-camera` | `sphere` |
+| `--scene <name>` | Which built-in scene to render: `sphere`, `plane-cube`, `all-objects`, `all-objects-alt-camera`, `showcase` | `sphere` |
 | `--width <n>` | Output image width in pixels | `300` |
 | `--height <n>` | Output image height in pixels | `200` |
 | `--brightness <f>` | Multiplies every light's brightness in the chosen scene (`1.0` = scene default, `0.5` = half as bright) | `1.0` |
+| `--aa <n>` | Anti-aliasing quality: casts `n × n` rays per pixel and averages them for smoother edges. `1` = off | `1` |
+| `--max-bounces <n>` | Bonus: how many times a ray is allowed to bounce off reflective materials. `0` disables reflections entirely (mirror materials render flat) | `0` |
 | `--out <path>` | Write to a file instead of stdout | stdout |
+
+While the render runs, a progress bar and timing summary print to stderr
+(stdout stays a clean pixel stream, so `> out.ppm` redirection is never
+polluted by status text).
 
 The 4 required images live in `images/` and were generated with:
 
 ```sh
-./target/release/rt --scene sphere --width 800 --height 600 --out images/scene1_sphere.ppm
-./target/release/rt --scene plane-cube --width 800 --height 600 --out images/scene2_plane_cube.ppm
-./target/release/rt --scene all-objects --width 800 --height 600 --out images/scene3_all_objects.ppm
-./target/release/rt --scene all-objects-alt-camera --width 800 --height 600 --out images/scene4_all_objects_alt_camera.ppm
+./target/release/rt --scene sphere --width 800 --height 600 --aa 2 --out images/scene1_sphere.ppm
+./target/release/rt --scene plane-cube --width 800 --height 600 --aa 2 --out images/scene2_plane_cube.ppm
+./target/release/rt --scene all-objects --width 800 --height 600 --aa 2 --out images/scene3_all_objects.ppm
+./target/release/rt --scene all-objects-alt-camera --width 800 --height 600 --aa 2 --out images/scene4_all_objects_alt_camera.ppm
+```
+
+The showcase render above (`images/showcase.ppm` / `.png`) uses the bonus
+reflection feature and was generated with:
+
+```sh
+./target/release/rt --scene showcase --width 800 --height 600 --aa 3 --max-bounces 4 --out images/showcase.ppm
 ```
 
 ## Creating objects
@@ -96,6 +125,24 @@ let scene = Scene::new()
 To move any object, change the point(s) passed into its constructor —
 e.g. change a sphere's center from `(0.0, 0.5, -3.0)` to `(1.0, 1.0, 1.0)`
 to render it centered on that point instead.
+
+### Material variants
+
+Beyond a flat `Material::new(color)`, two more constructors add visual
+variety without touching any object/intersection code:
+
+```rust
+// Two-tone checkerboard, e.g. for a floor: primary color, secondary
+// color, and cell size in world units.
+Material::checkered(Vec3::new(0.75, 0.75, 0.8), Vec3::new(0.22, 0.22, 0.28), 1.0)
+
+// A mirror-finish material (low diffuse, high reflectivity) — only
+// visibly reflects when rendered with --max-bounces > 0.
+Material::mirror(Vec3::new(0.9, 0.9, 0.95))
+
+// Or dial in reflectivity on any material by hand:
+Material::new(Vec3::new(0.95, 0.8, 0.15)).with_reflectivity(0.25)
+```
 
 ## Changing brightness
 
@@ -155,13 +202,14 @@ then add a matching variant to the `SceneChoice` enum and `match` in
 | `src/camera.rs` | Maps a pixel to a primary ray, given the camera's position/orientation/FOV |
 | `src/hittable.rs` | The `Hittable` trait every object implements, and `HitRecord` |
 | `src/objects/` | `Sphere`, `Plane`, `Cylinder`, `Cube` — one file per shape |
-| `src/material.rs` | Per-object color + ambient/diffuse/specular/shininess weights |
+| `src/material.rs` | Per-object color/pattern + ambient/diffuse/specular/shininess/reflectivity weights |
 | `src/light.rs` | Point light: position + brightness |
-| `src/scene.rs` | Holds all objects/lights, finds the closest hit for a ray |
-| `src/shading.rs` | Computes a hit point's final color (ambient + diffuse + specular + shadows) |
-| `src/scenes.rs` | The 4 required built-in scenes |
+| `src/scene.rs` | Holds all objects/lights/sky gradient, finds the closest hit for a ray |
+| `src/shading.rs` | Recursively traces a ray: ambient + diffuse + specular + shadows + mirror bounces |
+| `src/scenes.rs` | The 4 required built-in scenes, plus the bonus `showcase` scene |
 | `src/ppm.rs` | Writes the `.ppm` (P3) file format |
-| `src/main.rs` | CLI parsing and the per-pixel render loop |
+| `src/terminal.rs` | Hand-rolled ANSI banner/progress-bar/timing output (stderr only) |
+| `src/main.rs` | CLI parsing and the per-pixel (super-sampled) render loop |
 
 ## Testing
 
@@ -175,8 +223,23 @@ hit points, plus miss cases.
 
 ## Bonuses
 
-Not implemented yet. The `Material` struct already has spare capacity
-(ambient/diffuse/specular/shininess) so adding reflection/refraction later
-just means recursing in `shading.rs` when a material is reflective/
-transparent, gated behind a `-r`/`--reflections` flag as the subject
-suggests, without needing to change any object or camera code.
+- **Reflections** — `shading::trace` recursively bounces rays off
+  materials with `reflectivity > 0`, up to `--max-bounces` times (default
+  `0`, i.e. off, so the 4 mandatory renders are unaffected unless you
+  explicitly opt in).
+- **Anti-aliasing** — `--aa <n>` super-samples each pixel on an `n × n`
+  grid and averages the result, smoothing jagged edges.
+- **Procedural checkerboard pattern** — `Material::checkered(...)`
+  computes a two-tone pattern from the hit point instead of a flat color.
+- **Gradient sky** — `Scene::sky_color` replaces the old flat background
+  color with a horizon-to-zenith gradient, customizable per scene via
+  `.with_background(...)`.
+- **Themed CLI presentation** — `src/terminal.rs` prints a colored banner,
+  a live progress bar, and a render-time summary to stderr while
+  rendering, without any external crate.
+
+Not implemented: refraction/transparency, textures (image-mapped),
+particles, fluids. The `Material` struct's `reflectivity`/`pattern`
+fields were built with enough headroom that refraction (a `transparency`
++ `refractive_index` field, recursing the same way reflections do) would
+be the natural next addition.

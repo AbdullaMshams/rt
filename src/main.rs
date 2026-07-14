@@ -8,10 +8,12 @@ mod ray;
 mod scene;
 mod scenes;
 mod shading;
+mod terminal;
 mod vec3;
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
+use std::time::Instant;
 
 use clap::{Parser, ValueEnum};
 
@@ -25,6 +27,7 @@ enum SceneChoice {
     PlaneCube,
     AllObjects,
     AllObjectsAltCamera,
+    Showcase,
 }
 
 /// A simple ray tracer that renders a scene to a .ppm image.
@@ -47,6 +50,17 @@ struct Args {
     #[arg(long, default_value_t = 1.0)]
     brightness: f64,
 
+    /// Anti-aliasing quality: rays per pixel = aa*aa. 1 = off (one ray per
+    /// pixel, jagged edges), 2-4 = smooth edges at the cost of aa^2 render time.
+    #[arg(long, default_value_t = 1)]
+    aa: usize,
+
+    /// Bonus: max mirror-reflection bounces. 0 (default) disables
+    /// reflections entirely, so materials with reflectivity still render
+    /// flat — pass e.g. --max-bounces 4 to turn mirror surfaces on.
+    #[arg(long, default_value_t = 0)]
+    max_bounces: u32,
+
     /// Where to write the .ppm file. Defaults to stdout (so `cargo run -- ... > out.ppm` works).
     #[arg(long)]
     out: Option<String>,
@@ -61,6 +75,7 @@ fn main() -> io::Result<()> {
         SceneChoice::PlaneCube => scenes::scene_plane_cube(aspect_ratio),
         SceneChoice::AllObjects => scenes::scene_all_objects(aspect_ratio),
         SceneChoice::AllObjectsAltCamera => scenes::scene_all_objects_alt_camera(aspect_ratio),
+        SceneChoice::Showcase => scenes::scene_showcase(aspect_ratio),
     };
     let mut scene = build.scene;
     let camera = build.camera;
@@ -69,10 +84,18 @@ fn main() -> io::Result<()> {
         light.brightness *= args.brightness;
     }
 
-    let pixels = render(&scene, &camera, args.width, args.height);
+    // All status output (banner/progress/timing) goes to stderr, never
+    // stdout — stdout is reserved for the .ppm pixel stream when --out is
+    // omitted, so `cargo run -- ... > out.ppm` always produces a clean file.
+    terminal::print_banner();
+    terminal::print_render_info(&args_summary(&args));
 
-    match args.out {
-        Some(path) => {
+    let started = Instant::now();
+    let pixels = render(&scene, &camera, args.width, args.height, args.aa, args.max_bounces);
+    let elapsed = started.elapsed();
+
+    let result = match args.out {
+        Some(ref path) => {
             let mut writer = BufWriter::new(File::create(path)?);
             ppm::write_ppm(&mut writer, args.width, args.height, &pixels)
         }
@@ -83,30 +106,58 @@ fn main() -> io::Result<()> {
             writer.flush()?;
             result
         }
-    }
+    };
+
+    terminal::print_done(args.out.as_deref(), elapsed);
+    result
 }
 
-fn render(scene: &Scene, camera: &Camera, width: usize, height: usize) -> Vec<Color> {
+fn args_summary(args: &Args) -> String {
+    format!(
+        "{:?}  {}x{}  aa={} (×{} rays/px)  bounces={}",
+        args.scene,
+        args.width,
+        args.height,
+        args.aa,
+        args.aa * args.aa,
+        args.max_bounces
+    )
+}
+
+fn render(
+    scene: &Scene,
+    camera: &Camera,
+    width: usize,
+    height: usize,
+    aa: usize,
+    max_bounces: u32,
+) -> Vec<Color> {
+    let aa = aa.max(1);
+    let samples = (aa * aa) as f64;
     let mut pixels = Vec::with_capacity(width * height);
 
     // Rows are written top-to-bottom (per the .ppm format), but the camera's
     // `t` coordinate is bottom-to-top, so row 0 (top) maps to t = 1.0.
     for row in 0..height {
-        let t = 1.0 - (row as f64 / (height - 1).max(1) as f64);
+        terminal::print_progress(row, height);
         for col in 0..width {
-            let s = col as f64 / (width - 1).max(1) as f64;
-            let ray = camera.get_ray(s, t);
-
-            let color = match scene.closest_hit(&ray, 0.001, f64::INFINITY) {
-                Some(hit) => {
-                    let view_dir = -ray.direction.normalize();
-                    shading::color_at(&hit, scene, view_dir)
+            let mut accum = Color::splat(0.0);
+            for sub_row in 0..aa {
+                for sub_col in 0..aa {
+                    // Stratified supersampling: subdivide the pixel into an
+                    // aa*aa grid and cast one ray through the center of each
+                    // cell, then average — this is what smooths jagged edges.
+                    let t = 1.0
+                        - ((row as f64 + (sub_row as f64 + 0.5) / aa as f64) / height as f64);
+                    let s = (col as f64 + (sub_col as f64 + 0.5) / aa as f64) / width as f64;
+                    let ray = camera.get_ray(s, t);
+                    accum = accum + shading::trace(&ray, scene, 0, max_bounces);
                 }
-                None => scene.background,
-            };
-            pixels.push(color);
+            }
+            pixels.push(accum / samples);
         }
     }
+    terminal::print_progress_done(height);
 
     pixels
 }
